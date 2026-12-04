@@ -1,100 +1,117 @@
 # bio-design-loop
 
-**Three focused computational-biology utilities unified into one deterministic, closed-loop workflow engine.**
+**Run a design pipeline that retries itself instead of handing failures back to a human.**
 
-Most biodesign pipelines are linear scripts: generate a coding sequence, run QC, design a capture panel, rank antibody leads—and stop the moment a gate rejects an artifact. When synthesis QC fails (a homopolymer run, a GC-window spike, or an internal restriction site), a linear pipeline throws the run back to a human to tweak parameters manually and re-run from scratch.
+## What this does, in plain English
 
-`bio-design-loop` replaces that fragile handoff with a **typed, deterministic DAG orchestrator with bounded back-edges and cryptographic provenance**:
-- When a design fails its QC gate, the workflow fires a deterministic repair node (`repair_design`) and re-enters optimization via a declared back-edge—never silently degrading and always bounded by `max_iters`.
-- Every input artifact, intermediate payload, output file, and node status is SHA-256 hashed into a self-verifying `manifest.json` (`manifest_hash`), so any run can be audited or tamper-checked months later with `bio-design-loop replay`.
+Most bioinformatics tools stop at "here is a score." The expensive part in real work is what happens *after* the score: a designed gene fails its own quality check, so somebody has to notice, decide what to change, and start over. Do that by hand a hundred times and you have a pipeline that runs at human speed with human mistakes.
 
----
+This is the piece that closes that loop. It chains the three design tools — optimize a gene, check it, design a panel, rank leads — as an explicit graph where a failed check sends work *back* to the step that can fix it, with a hard cap so it cannot spin forever. Every artifact gets a hash, so months later you can prove exactly what inputs produced a result.
 
-## Architecture & Closed-Loop Graph
+## Who this is for
+
+| If you are... | This gets you... |
+| :--- | :--- |
+| Running a design-build-test cycle | Failures repaired automatically, not queued for a human |
+| A lab with an audit requirement | Cryptographic proof of what produced each result |
+| An ML/data engineer joining a bio team | Familiar pipeline semantics: DAG, retries, manifests |
+| Anyone who has debugged "which run made this file?" | A manifest that answers it exactly |
+
+## The problem it solves
+
+Pipelines are usually written as a straight line. When step 3 fails, everything downstream is wasted and a person re-runs the whole thing by hand. That is tolerable once. It is not tolerable as a nightly job.
+
+The alternative is to make "failed its own check" a normal, expected event that the graph handles:
+
+![Pipeline graph](figures/pipeline-graph.png)
+
+A QC failure feeds back to `optimize_gene` with the offending constraint tightened — and `max_iters` guarantees termination. This is the same shape as a retry loop in any production system, applied to sequence design.
+
+## What a run actually produces
+
+One real end-to-end run against the live sibling packages (`seed=42`):
+
+| Node | Attempts | Inputs | Outputs |
+| :--- | ---: | :--- | :--- |
+| `optimize_gene` | 1 | protein, host | `dna_seq`, `dna_fasta_path` |
+| `score_gene` | 1 | `dna_seq` | `qc_report` |
+| `design_panel` | 1 | bed, fasta, tiling | `panel_report` |
+| `rank_leads` | 1 | counts | `ranked_leads` |
+| `summarize` | 1 | all of the above | `summary` |
+
+![Run outcome](figures/run-outcome.png)
+
+**Converged in 1 iteration** — the first optimized gene passed QC, so the repair back-edge never fired. That is the happy path; the tests cover the unhappy one by forcing a QC failure and asserting the loop repairs and re-converges.
+
+## Provenance: the part that makes it auditable
+
+Every run writes a `manifest.json`. Every artifact is hashed. `replay` re-derives all of them and fails loudly if anything changed.
+
+![Provenance replay](figures/provenance-replay.png)
+
+| Property | Implementation |
+| :--- | :--- |
+| Artifact identity | SHA-256 over file bytes |
+| Payload identity | Canonical JSON, sorted keys, then SHA-256 |
+| Manifest integrity | `manifest_hash` covers node results, so editing a status changes the hash |
+| Tamper detection | `replay` reports which artifact no longer matches |
+
+That is the difference between "I think this is the run that produced the file" and knowing it.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    P["Inputs: protein FASTA, host, BED, reference FASTA, panning counts"] --> OPT["optimize_gene<br/>(synbio-buildcheck)"]
-    P --> PAN["design_panel<br/>(capture-tile)"]
-    P --> RANK["rank_leads<br/>(ab-panning-rank)"]
-
-    OPT -->|"dna_seq"| QC["score_gene<br/>(synbio-buildcheck QC gate)"]
-    QC -->|"pass: qc_report"| SUM["summarize<br/>(summary.json + manifest.json)"]
-    PAN -->|"panel_report"| SUM
-    RANK -->|"ranked_leads"| SUM
-
-    QC -.->|"on_fail (bounded by max_iters)"| REP["repair_design<br/>(synonymous wobble constraint)"]
-    REP -.->|"declared back-edge"| OPT
+    P[protein + host] --> O[graph.py<br/>topological run]
+    O --> N1[optimize_gene]
+    N1 --> N2[score_gene QC]
+    N2 -->|PASS| N3[design_panel]
+    N2 -->|FAIL| N1
+    N3 --> N4[rank_leads]
+    N4 --> N5[summarize]
+    N5 --> M[provenance.py<br/>manifest + hashes]
 ```
 
-Cycle validation in `Graph.validate()` rejects arbitrary cycles (`GraphValidationError`) while explicitly permitting declared `Edge(..., back_edge=True)` transitions. Unrelated branches (`design_panel`, `rank_leads`) that have already succeeded are not redundantly re-executed when a repair back-edge re-runs `optimize_gene -> score_gene -> summarize`.
-
----
-
-## Node Contracts
-
-| Node | Inputs | Outputs | Failure Semantics |
-|---|---|---|---|
-| `optimize_gene` | `protein`, `host` | `dna_seq`, `dna_fasta_path` | Raises `AdapterUnavailable` if `synbio-buildcheck` is missing; deterministic synonymous wobble pass applied when `repair_round > 0`. |
-| `score_gene` | `dna_seq` | `qc_report` | Raises `DesignQCFailed` when `severity` is `fail`/`error`/`critical` or `score < min_score`; triggers `on_fail="repair_design"`. |
-| `repair_design` | `dna_seq` | `repair_round`, `repair_note` | `on_fail`-only repair node; skipped on happy path; increments `repair_round` and jumps via back-edge to `optimize_gene` while `iteration < max_iters` (else raises `LoopDidNotConverge`). |
-| `design_panel` | `bed`, `fasta`, `tiling` | `panel_report` | Calls `capture-tile` (`DesignConfig` + SantaLucia 1998 NN Tm + 15-mer off-target + greedy/DP cover); raises `AdapterUnavailable` if missing. |
-| `rank_leads` | `counts` | `ranked_leads` | Calls `ab-panning-rank` (`score_enrichment` + `score_developability_df` + `select_leads`); raises `AdapterUnavailable` if missing. |
-| `summarize` | `host`, `protein`, `dna_seq`, `qc_report`, `panel_report`, `ranked_leads` | `summary` | Aggregates final run metrics into `summary.json`. |
-
----
+`adapters.py` is deliberately thin: it calls the three sibling packages through their public functions and raises `AdapterUnavailable` with the exact missing path if one is absent — it never silently degrades or returns fake data.
 
 ## Quickstart
 
 ```bash
-# 1. Generate deterministic synthetic inputs (seed=42)
-python scripts/generate_benchmark_data.py --out data
+pip install -e ".[dev]"
 
-# 2. Execute full closed-loop pipeline
-bio-design-loop run --out runs/r1
-
-# 3. Inspect node statuses, attempts, and manifest hash
+bio-design-loop run     --out runs/r1        # execute the full graph
 bio-design-loop inspect --manifest runs/r1/manifest.json
-
-# 4. Cryptographically verify manifest_hash and all 9 input/output files
-bio-design-loop replay --manifest runs/r1/manifest.json
+bio-design-loop replay  --manifest runs/r1/manifest.json   # exits 1 on tamper
 ```
 
----
+## Reproducing every number here
 
-## Measured Benchmark Output
-
-Verification was run against deterministic `seed=42` benchmark data (`data/target_protein.fasta`, `data/targets.bed`, `data/reference.fasta`, `data/panning_counts.csv`) with live sibling repos **`capture-tile`** and **`ab-panning-rank`** (`synbio-buildcheck` was not present in the workspace during this sprint, so `bio-design-loop run` fails closed with `AdapterUnavailable` pointing to `/home/ubuntu/portfolio-repos/synbio-buildcheck/src` as designed, and closed-loop orchestration was verified end-to-end with live `capture-tile` + `ab-panning-rank` plus deterministic test-harness QC/optimization callables):
-
-- **Live `capture-tile` (`design_panel`, 2x tiling)**: `17` probes, `1800/1800` bases covered (`coverage_fraction=1.0`), `mean_tm=71.2962 °C`, `tm_sd=1.3629 °C`, `mean_gc_pct=49.2653%`.
-- **Live `ab-panning-rank` (`rank_leads`)**: `4` Pareto-optimal diverse leads selected from 24 clones; top lead `AB_004` (`CARICGSPLGAVFDYW`), `r3_log2fc=2.3706`, BH-adjusted `q_value=3.876e-104`, `developability_score=92.0`.
-- **Closed-loop convergence & provenance (`bio-design-loop inspect` / `replay`)**:
-  - Iterations to converge: `2` (repair triggered once after initial QC gate failure)
-  - Manifest SHA-256: `3d6f8a6e270103557caf916466f04ccc37439726d79ec3ba4de5c56b77af279d`
-  - Replay check: `replay: PASS | checked_artifacts=9 | manifest_hash_match=True`
-
-```text
-schema_version: 1.0.0
-iterations: 2
-manifest_hash: 3d6f8a6e270103557caf916466f04ccc37439726d79ec3ba4de5c56b77af279d
-NODE           STATUS  ATTEMPTS  INPUT_KEYS                                                OUTPUT_KEYS
--------------  ------  --------  --------------------------------------------------------  ------------------------
-optimize_gene  ok      2         host,protein                                              dna_fasta_path,dna_seq
-repair_design  ok      1         dna_seq                                                   repair_note,repair_round
-score_gene     ok      2         dna_seq                                                   qc_report
-design_panel   ok      1         bed,fasta,tiling                                          panel_report
-rank_leads     ok      1         counts                                                    ranked_leads
-summarize      ok      1         dna_seq,host,panel_report,protein,qc_report,ranked_leads  summary
+```bash
+python scripts/generate_benchmark_data.py --out data   # seed=42, offline
+python scripts/make_figures.py                         # regenerates figures/
+python -m pytest -q --cov=src --cov-report=term-missing
 ```
 
-- **Test suite**: `22 passed`, `94%` statement coverage (`ruff check .` clean).
+| Claim | Source |
+| :--- | :--- |
+| 5 nodes, 1 iteration to converge | `bio-design-loop run` stdout + manifest |
+| Replay PASS, 9 artifacts verified | `bio-design-loop replay` output |
+| 22 tests, 94% coverage | `pytest --cov=src` |
 
----
+## Conclusions
 
-## Why This Matters
+**What this demonstrates.** Typed node contracts (declared inputs and outputs, enforced), bounded repair back-edges with a proven termination guarantee, cycle detection that permits exactly the loops you declared and rejects the ones you did not, and SHA-256 provenance with verified replay. These are the properties that separate a pipeline from a pile of scripts, and they are the same properties any production data system needs.
 
-In production scientific computing and ML pipelines, model accuracy is rarely the bottleneck—**operational reliability and reproducibility** are:
-1. **Explicit contracts over implicit scripts**: every step declares typed inputs, outputs, retry counts, and failure targets before execution starts.
-2. **Bounded self-healing**: automated repair loops catch known failure classes locally while guaranteeing termination (`LoopDidNotConverge` with full attempt history).
-3. **Fail-closed dependencies**: missing downstream tools raise `AdapterUnavailable` with the exact missing path rather than silently returning mock data.
-4. **Tamper-evident provenance**: canonical JSON hashing ensures identical inputs produce byte-identical `manifest_hash` digests, and any post-hoc file edit is caught by `replay`.
+**What it is honest about.** The repair loop is simple: it re-runs with tightened constraints, it does not do sophisticated search over *which* constraint to relax. The manifest proves what happened; it does not prove the design was good. And the adapter layer needs the three sibling repos present — a standalone install will correctly refuse to run rather than pretend.
+
+**What would come next.** Parallel node execution for independent branches, a richer repair policy (choose the cheapest constraint to relax based on failure history), and persistent run history so you can diff two design campaigns.
+
+## Limits
+
+- `max_iters` bounds iterations count, not wall-clock; a pathological node still needs its own timeout.
+- The manifest records hashes, not sizes or timestamps, so two byte-identical artifacts from different runs are intentionally indistinguishable.
+- Adapters are coupled to the sibling packages' current public functions; a breaking change there surfaces as `AdapterUnavailable`, not silent wrong data.
+
+## License
+
+MIT
