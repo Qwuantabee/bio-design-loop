@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bio-design-loop"
+version = "0.1.0"
+description = "Typed deterministic DAG orchestrator with bounded back-edges and cryptographic provenance for closed-loop biodesign."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12.0",
+    "pydantic>=2.0.0",
+]
+
+[project.scripts]
+bio-design-loop = "bio_design_loop.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bio_design_loop"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
