@@ -16,8 +16,9 @@ import matplotlib.pyplot as plt
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from bio_design_loop.cli import app  # noqa: E402
 from typer.testing import CliRunner  # noqa: E402
+
+from bio_design_loop.cli import app  # noqa: E402
 
 FIG = ROOT / "figures"
 FIG.mkdir(exist_ok=True)
@@ -129,5 +130,8 @@ fig.savefig(FIG / "provenance-replay.png", bbox_inches="tight")
 plt.close(fig)
 
 print(f"figures written to {FIG}")
-print(f"wall_clock_s={elapsed:.2f} iterations={iters} attempts={dict(zip(names, attempts, strict=True))}")
+print(
+    f"wall_clock_s={elapsed:.2f} iterations={iters} "
+    f"attempts={dict(zip(names, attempts, strict=True))}"
+)
 print(f"replay_ok={ok}")
